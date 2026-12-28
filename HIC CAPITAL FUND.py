@@ -14,7 +14,7 @@ import yfinance as yf
 # PATHS & CONSTANTS
 # =============================================================================
 EXCEL_PATH    = "portfolio_holdings.xlsx"
-CCY_CACHE     = Path("/Users/tevajanura/Downloads/currency_cache.json")
+CCY_CACHE     = Path("currency_cache.json")   # created automatically next to the app
 FUND_SIZE_USD = 1_000_000.0    #starting capital
 RF_ANNUAL     = 0.02           # risk-free rate
 
@@ -64,6 +64,15 @@ FALLBACK_CHF = {
     "USD":0.888,"EUR":0.940,"GBP":1.120,"JPY":0.0059,"CHF":1.0,"CAD":0.650,
     "AUD":0.570,"HKD":0.114,"INR":0.0104,"CNY":0.122,"SEK":0.083,"NOK":0.083,
     "DKK":0.126,"SGD":0.660,"KRW":0.00065,
+}
+
+# Currency implied by the Yahoo ticker ending, used only if Yahoo does not answer.
+# Tickers without an ending listed here are assumed to be in USD.
+SUFFIX_CCY = {
+    ".AS":"EUR",".DE":"EUR",".F":"EUR",".PA":"EUR",".MI":"EUR",".MC":"EUR",".BR":"EUR",
+    ".HE":"EUR",".LS":"EUR",".SW":"CHF",".NS":"INR",".BO":"INR",".HK":"HKD",".AX":"AUD",
+    ".TO":"CAD",".V":"CAD",".T":"JPY",".KS":"KRW",".KQ":"KRW",".OL":"NOK",".ST":"SEK",
+    ".CO":"DKK",".SI":"SGD",".SA":"BRL",".MX":"MXN",".SS":"CNY",".SZ":"CNY",
 }
 
 # Colours
@@ -158,7 +167,8 @@ def _resolve_currencies(tickers: list[str]) -> dict[str, str]:
                     ccy = raw.upper(); break
             except Exception as e:
                 time.sleep(2 ** attempt)
-        result[t] = ccy or "USD"
+        suffix    = "." + t.rsplit(".", 1)[1].upper() if "." in t else ""
+        result[t] = ccy or SUFFIX_CCY.get(suffix, "USD")
         if ccy:
             disk[t] = ccy; dirty = True
         time.sleep(0.3)
@@ -342,8 +352,10 @@ def load_market_data() -> dict:
 
     # ── 4. Download ALL prices in one batch ───────────────────────────────────
     #    tickers = holdings + all sector ETFs + broad MSCI World benchmark
+    #    Fully sold positions are included too: their past trades still affect cash and NAV.
     all_tickers = (
         list(portfolio.keys())
+        + list(info_df.index)
         + list(SECTOR_ETFS.values())
         + [MSCI_WORLD]
     )
@@ -366,8 +378,8 @@ def load_market_data() -> dict:
     prices_df = close   # one column per ticker, native currency prices
 
     # ── 5. Download FX rates ──────────────────────────────────────────────────
-    # Exclude USD (always 1.0) and CHF (CHF→CHF = 1.0; USD→CHF handled separately).
-    currencies_needed = list({info["currency"] for info in portfolio.values()} - {"USD", "CHF"})
+    # Every currency ever traded (including closed positions), except USD (always 1.0).
+    currencies_needed = list(set(info_df["currency"]) - {"USD"})
 
     fx_pairs_usd = {ccy: f"{ccy}USD=X" for ccy in currencies_needed}
     # For CHF we only need the USD→CHF rate; other currencies go via native→USD→CHF.
@@ -395,10 +407,18 @@ def load_market_data() -> dict:
     #    and record: cash, equity value (USD), total NAV (USD).
     all_dates = prices_df.index
 
+    # Currency of every ticker ever traded, including fully sold positions
+    ccy_of = info_df["currency"].to_dict()
+
     # Group transactions by normalized date for O(1) lookup
     tx_by_date: dict[pd.Timestamp, list] = {}
     for _, row in tx.sort_values("Date").iterrows():
         d = row["Date"].normalize()
+        # Weekend/holiday trades are booked on the last trading day before them
+        # (same day whose close is used as the price) instead of being ignored.
+        earlier = all_dates[all_dates <= d]
+        if len(earlier):
+            d = pd.Timestamp(earlier[-1]).normalize()
         tx_by_date.setdefault(d, []).append(row)
 
     cash_usd    = FUND_SIZE_USD
@@ -414,7 +434,7 @@ def load_market_data() -> dict:
             qty    = int(tr["Quantity"])
             p_nat  = price_on(ticker, date, prices_df) \
                      or portfolio.get(ticker, {}).get("purchase_price", 0.0)
-            p_usd  = p_nat * get_fx_usd(portfolio.get(ticker, {}).get("currency","USD"), date, fx_usd_raw)
+            p_usd  = p_nat * get_fx_usd(ccy_of.get(ticker, "USD"), date, fx_usd_raw)
             if tr["Action"] == "Buy":
                 cash_usd -= p_usd * qty
                 live_shares[ticker] = live_shares.get(ticker, 0) + qty
@@ -424,7 +444,7 @@ def load_market_data() -> dict:
 
         # Mark equity to market in USD
         equity_usd = sum(
-            price_on(t, date, prices_df) * shares * get_fx_usd(portfolio.get(t, {}).get("currency","USD"), date, fx_usd_raw)
+            price_on(t, date, prices_df) * shares * get_fx_usd(ccy_of.get(t, "USD"), date, fx_usd_raw)
             for t, shares in live_shares.items()
             if shares > 0 and price_on(t, date, prices_df) is not None
         )
@@ -477,6 +497,10 @@ def _yf_info_retry(ticker: str, max_attempts: int = 4, base_delay: float = 3.0):
 
 
 def _extract_ratios(ti: dict, cf_df=None, bs_df=None) -> dict:
+    # Computed from the annual dividend, because Yahoo's own dividendYield field
+    # is a fraction in some yfinance versions and a percentage in others.
+    price     = ti.get("currentPrice") or ti.get("previousClose")
+    div_yield = (ti.get("dividendRate") or 0) / price * 100 if price else None
     ocf_r = None
     if cf_df is not None and bs_df is not None:
         try:
@@ -489,7 +513,7 @@ def _extract_ratios(ti: dict, cf_df=None, bs_df=None) -> dict:
         "P/E Ratio":          ti.get("trailingPE"),
         "Forward P/E":        ti.get("forwardPE"),
         "P/B Ratio":          ti.get("priceToBook"),
-        "Dividend Yield (%)": (ti.get("dividendYield") or 0)*100,
+        "Dividend Yield (%)": div_yield,
         "Profit Margin (%)":  (ti.get("profitMargins")  or 0)*100,
         "ROE (%)":            (ti.get("returnOnEquity") or 0)*100,
         "ROA (%)":            (ti.get("returnOnAssets") or 0)*100,
@@ -658,7 +682,7 @@ if main_page == "Transactions":
         lambda r: price_on(r["Ticker"], r["Date"], prices_df), axis=1
     )
     display_tx["Currency"]   = display_tx["Ticker"].apply(
-        lambda t: portfolio.get(t, {}).get("currency", "")
+        lambda t: info_df["currency"].get(t, "")
     )
     display_tx["Gross Value"] = display_tx.apply(
         lambda r: r["Exec Price"] * r["Quantity"] if pd.notna(r["Exec Price"]) else None, axis=1
@@ -686,7 +710,7 @@ if main_page == "Transactions":
     bubble_tx = tx.reset_index(drop=True).copy()
     bubble_tx["exec_price_usd"] = bubble_tx.apply(
         lambda r: (price_on(r["Ticker"], r["Date"], prices_df) or 0)
-                  * spot_usd.get(portfolio.get(r["Ticker"],{}).get("currency","USD"), 1.0),
+                  * spot_usd.get(info_df["currency"].get(r["Ticker"], "USD"), 1.0),
         axis=1
     )
     bubble_tx["gross_value"] = bubble_tx["exec_price_usd"] * bubble_tx["Quantity"]
@@ -775,7 +799,7 @@ elif main_page == "Home":
                 from scipy import stats as scipy_stats
                 reg = pd.DataFrame({"m": mr, "p": pr}).dropna()
                 if len(reg) > 2:
-                    slope, intercept, r_val, *_ = scipy_stats.linregress(reg["m"], reg["p"])
+                    slope, intercept, r_val, *_ = scipy_stats.linregress(reg["m"] - rf_d, reg["p"] - rf_d)
                     beta, alpha_ann, r_sq = slope, intercept * 252, r_val**2
                 else:
                     beta = alpha_ann = r_sq = 0.0
@@ -803,7 +827,8 @@ elif main_page == "Home":
 
             # ── NAV vs MSCI World chart ────────────────────────────────────────
             st.markdown("### **Portfolio vs MSCI World**")
-            nav_norm  = nav_slice["nav_usd"] / FUND_SIZE_USD * 100
+            start_nav = nav_slice["nav_usd"].iloc[0]   # both lines start at 100 on the chosen start date
+            nav_norm  = nav_slice["nav_usd"] / start_nav * 100
             msci_norm = msci_slice / msci_slice.iloc[0] * 100
 
             fig = go.Figure()
@@ -813,7 +838,7 @@ elif main_page == "Home":
                                      customdata=nav_slice["nav_usd"].values))
             fig.add_trace(go.Scatter(x=msci_norm.index, y=msci_norm, name="MSCI World (URTH)",
                                      line=dict(color=RED, width=2)))
-            fig.update_layout(title="Fund NAV vs MSCI World (Base 100 = $1,000,000)",
+            fig.update_layout(title=f"Fund NAV vs MSCI World (Base 100 = ${start_nav:,.0f})",
                               xaxis_title="Date", yaxis_title="Index (Base 100)",
                               hovermode="x unified", height=520, template="plotly_white")
             st.plotly_chart(fig, width='stretch')
@@ -823,7 +848,7 @@ elif main_page == "Home":
             final_nav    = final["nav_usd"]
             final_equity = final["equity_usd"]
             final_cash   = final["cash_usd"]
-            port_ret_tot = (final_nav - FUND_SIZE_USD) / FUND_SIZE_USD * 100
+            port_ret_tot = (final_nav - start_nav) / start_nav * 100
             msci_ret_tot = (msci_slice.iloc[-1] - msci_slice.iloc[0]) / msci_slice.iloc[0] * 100
             outperf      = port_ret_tot - msci_ret_tot
             cash_pct     = final_cash / final_nav * 100 if final_nav else 0
@@ -842,8 +867,7 @@ elif main_page == "Home":
             treemap_rows = []
             for ticker, shares in live_shares.items():
                 if shares <= 0: continue
-                info  = portfolio.get(ticker)
-                if info is None: continue
+                info  = info_df.loc[ticker]   # also covers positions sold after the end date
                 p_nat = price_on(ticker, final_date, prices_df)
                 if p_nat is None: continue
                 ccy     = info["currency"]
@@ -851,13 +875,14 @@ elif main_page == "Home":
                 val_usd = p_usd * shares
 
                 # Average cost in USD
-                buy_tx   = tx[(tx["Ticker"]==ticker) & (tx["Action"]=="Buy")]
+                buy_tx   = tx[(tx["Ticker"]==ticker) & (tx["Action"]=="Buy") & (tx["Date"]<=final_date)]
                 cost_usd = sum(
-                    (price_on(ticker, r["Date"], prices_df) or info["purchase_price"])
+                    (price_on(ticker, r["Date"], prices_df) or 0.0)
                     * get_fx_usd(ccy, r["Date"], fx_usd_df) * int(r["Quantity"])
                     for _, r in buy_tx.iterrows()
                 )
-                avg_cost = cost_usd / shares if shares else 0
+                bought   = int(buy_tx["Quantity"].sum())   # shares bought, not shares left
+                avg_cost = cost_usd / bought if bought else 0
                 perf     = (p_usd - avg_cost) / avg_cost * 100 if avg_cost else 0
 
                 treemap_rows.append({"ticker": ticker, "name": info["name"],
@@ -884,16 +909,15 @@ elif main_page == "Home":
                 hovertemplate="<b>%{label}</b><br>Weight: %{customdata[0]:.2f}%<br>Return: %{customdata[1]:.2f}%<br>Value: $%{customdata[2]:,.0f}<br>Ccy: %{customdata[3]}<extra></extra>",
             )
             fig_tm.update_layout(height=600, margin=dict(t=50, l=0, r=0, b=0))
-            st.plotly_chart(fig_tm, use_container_width=True)
+            st.plotly_chart(fig_tm, width='stretch')
 
             # Holdings table
-            ht = tm_df.copy()
+            ht = tm_df.sort_values("performance", ascending=False)   # sort numbers, not text
             ht["Return (%)"]  = ht["performance"].apply(lambda x: f"{x:.2f}%")
             ht["Weight (%)"]  = ht["weight"].apply(lambda x: f"{x:.2f}%")
             ht["Value (USD)"] = ht["value"].apply(lambda x: f"${x:,.0f}")
             st.dataframe(ht[["name","ticker","currency","Weight (%)","Return (%)","Value (USD)"]]
-                         .rename(columns={"name":"Company","ticker":"Ticker","currency":"Ccy"})
-                         .sort_values("Return (%)", ascending=False),
+                         .rename(columns={"name":"Company","ticker":"Ticker","currency":"Ccy"}),
                          width='stretch', hide_index=True)
 
     # =========================================================================
@@ -1289,34 +1313,38 @@ elif main_page in ["TMT","FIG","Industrials","PUI","Consumer Goods","Healthcare"
                 if bm_close.empty:
                     st.error(f"No price data for benchmark {bm_ticker}."); st.stop()
 
-                # Build daily sector portfolio value in USD from prices_df (no extra downloads)
-                date_range = bm_close.index
-                sec_nav    = nav_df.loc[str(start_date):str(end_date)]
+                # Every stock this sector has ever held, including fully sold ones
+                sec_tickers = [t for t in info_df.index if info_df.loc[t, "sector"] == sector_name]
+                days = bm_close.index.intersection(nav_df.index)
 
-                # Compute sector-specific value: sum(price_usd * shares_held) for sector tickers
-                first_sector_trade = tx[tx["Ticker"].isin(sector_holdings.keys())]["Date"].min().normalize()
-                active_dates = date_range[date_range >= first_sector_trade]
+                # Shares held at each day's close, and closing prices in USD
+                shares_h = pd.DataFrame(nav_df.loc[days, "live_shares"].tolist(), index=days)[sec_tickers]
+                px_usd   = pd.DataFrame({
+                    t: [(price_on(t, d, prices_df) or 0) * get_fx_usd(info_df.loc[t, "currency"], d, fx_usd_df)
+                        for d in days] for t in sec_tickers}, index=days)
 
-                sec_vals = pd.Series(dtype=float, index=active_dates)
-                for date in active_dates:
-                    live = nav_df.loc[date, "live_shares"] if date in nav_df.index else {}
-                    sec_vals[date] = sum(
-                        (price_on(t, date, prices_df) or 0) * live.get(t, 0) * get_fx_usd(portfolio[t]["currency"], date, fx_usd_df)
-                        for t in sector_holdings if t in live
-                    )
-                sec_vals = sec_vals[sec_vals > 0]
-                if sec_vals.empty:
-                    st.warning("Could not compute sector values."); st.stop()
+                # Time-weighted return: each day compares the shares held overnight at
+                # yesterday's and today's prices. Buying or selling shares therefore
+                # never counts as a gain or a loss; only price and FX moves do.
+                overnight = shares_h.shift(1).fillna(0)
+                daily_pnl = (overnight * px_usd.diff()).fillna(0)
+                opening   = (overnight * px_usd.shift(1)).sum(axis=1)
+                invested  = opening > 0
+                if not invested.any():
+                    st.warning("No holdings in this sector during that period."); st.stop()
 
                 from scipy import stats as scipy_stats
 
-                sec_ret = sec_vals.pct_change().dropna()
-                sec_ret = sec_ret[sec_ret.abs() <= 0.25]
+                sec_ret = daily_pnl.sum(axis=1)[invested] / opening[invested]
+                # Start both lines at the close on which the sector was first held
+                base_day = days[days < sec_ret.index[0]][-1]
+                bm_close = bm_close.loc[base_day:]
+                sec_idx  = pd.concat([pd.Series([1.0], index=[base_day]), (1 + sec_ret).cumprod()])
                 bm_ret  = bm_close.pct_change().dropna()
                 common  = sec_ret.index.intersection(bm_ret.index)
                 sr, br  = sec_ret.loc[common], bm_ret.loc[common]
 
-                trs = ((sec_vals.iloc[-1]/sec_vals.iloc[0])-1)*100
+                trs = (sec_idx.iloc[-1]-1)*100
                 trb = ((bm_close.iloc[-1]/bm_close.iloc[0])-1)*100
                 rf_d    = RF_ANNUAL/252
                 exc     = sr - rf_d
@@ -1329,7 +1357,7 @@ elif main_page in ["TMT","FIG","Industrials","PUI","Consumer Goods","Healthcare"
                     beta = alpha_a = 0.0
                 vol_s = sr.std(ddof=1)*np.sqrt(252)*100
                 vol_b = br.std(ddof=1)*np.sqrt(252)*100
-                cum   = (1+sr).cumprod()
+                cum   = sec_idx
                 mdd   = ((cum-cum.expanding().max())/cum.expanding().max()).min()*100
                 act   = sr-br
                 te    = act.std(ddof=1)*np.sqrt(252)
@@ -1348,7 +1376,7 @@ elif main_page in ["TMT","FIG","Industrials","PUI","Consumer Goods","Healthcare"
                 c1.metric("Alpha (Ann.)",   f"{alpha_a*100:.2f}%")
                 c2.metric("Tracking Error", f"{te*100:.2f}%")
 
-                sn = (sec_vals/sec_vals.iloc[0])*100
+                sn = sec_idx*100
                 bn = (bm_close/bm_close.iloc[0])*100
                 fig = go.Figure()
                 fig.add_trace(go.Scatter(x=sn.index, y=sn, name=f"{sector_name} (USD)", mode="lines",
@@ -1363,24 +1391,26 @@ elif main_page in ["TMT","FIG","Industrials","PUI","Consumer Goods","Healthcare"
                 ]))
                 fig.update_layout(yaxis_title="Base = 100", xaxis_title="Date")
                 st.plotly_chart(fig, width='stretch')
+                st.caption("Time-weighted return in USD: buying or selling shares does not count as "
+                           "performance. Includes stocks that have since been fully sold.")
 
                 # Per-holding breakdown
                 st.markdown("### Holdings Breakdown (USD)")
                 hp_rows = []
-                for ticker, info in sector_holdings.items():
-                    ps = price_series(ticker).loc[str(start_date):str(end_date)]
-                    if ps.empty: continue
-                    ip  = float(ps.iloc[0]); cp_ = float(ps.iloc[-1])
-                    ret = (cp_/ip - 1)*100
-                    iv  = ip  * get_fx_usd(info["currency"], ps.index[0], fx_usd_df)  * info["quantity"]
-                    cv  = cp_ * get_fx_usd(info["currency"], ps.index[-1], fx_usd_df) * info["quantity"]
+                end_val = shares_h.iloc[-1] * px_usd.iloc[-1]
+                for ticker in sec_tickers:
+                    held = overnight[ticker] > 0
+                    if not held.any(): continue
+                    # Return in USD from the first to the last day held within the period
+                    ret = ((1 + px_usd[ticker].pct_change()[held]).prod() - 1) * 100
                     hp_rows.append({
-                        "Ticker": ticker, "Name": info["name"], "Ccy": info["currency"],
-                        "Return (%)": round(ret,2),
-                        "Weight (%)": round(iv/sec_vals.iloc[0]*100, 2) if sec_vals.iloc[0] else 0,
-                        "Contribution (%)": round((cv-iv)/sec_vals.iloc[0]*100, 2) if sec_vals.iloc[0] else 0,
+                        "Ticker": ticker, "Name": info_df.loc[ticker, "name"], "Ccy": info_df.loc[ticker, "currency"],
+                        "Status": "Held" if shares_h[ticker].iloc[-1] > 0 else "Sold",
+                        "Return while held (%)": round(ret, 2),
+                        "Gain/Loss (USD)": round(daily_pnl[ticker].sum()),
+                        "Weight in sector now (%)": round(end_val[ticker]/end_val.sum()*100, 2) if end_val.sum() else 0,
                     })
-                st.dataframe(pd.DataFrame(hp_rows).sort_values("Return (%)", ascending=False),
+                st.dataframe(pd.DataFrame(hp_rows).sort_values("Return while held (%)", ascending=False),
                              hide_index=True, width='stretch')
 
                 # Correlation matrix
@@ -1589,16 +1619,16 @@ elif main_page in ["TMT","FIG","Industrials","PUI","Consumer Goods","Healthcare"
 
                         st.markdown("---")
                         st.markdown("### Investment Thesis")
-                        st.info(cinfo.get("thesis","No thesis available."))
+                        st.info(cinfo.get("thesis") or "No thesis available.")
 
                         st.markdown("---")
                         st.markdown("### DCF Parameters")
                         c1, c2 = st.columns(2)
-                        c1.write(f"**WACC:** {cinfo.get('WACC','N/A')}%")
+                        c1.write(f"**WACC:** {cinfo['WACC']}%" if cinfo.get("WACC") else "**WACC:** N/A")
                         with c2:
                             st.write(f"**Cash Flow Projections ({ccy}):**")
                             for i in range(1,6):
-                                st.write(f"Year {i}: {cinfo.get(f'CF_{i}','N/A')}")
+                                st.write(f"Year {i}: {cinfo.get(f'CF_{i}') or 'N/A'}")
 
 # =============================================================================
 # FOOTER
